@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Toroidal Go</title>
+  <style>
+    *{margin:0;padding:0;box-sizing:border-box}
+    body{font-family:Arial,sans-serif;background:#1a1a2e;overflow:hidden;display:flex}
+    canvas{display:block;cursor:crosshair}
+    #ui{width:200px;padding:15px;background:#16213e;color:#fff}
+    h2{margin-bottom:15px;color:#66d9e8;font-size:18px}
+    .box{background:#0f3460;padding:10px;border-radius:8px;margin-bottom:10px}
+    .row{display:flex;align-items:center;gap:8px}
+    .dot{width:20px;height:20px;border-radius:50%;border:2px solid #666}
+    .black{background:#1a1a1a}.white{background:#f0f0f0}
+    button{width:100%;padding:8px;margin:3px 0;border:none;border-radius:5px;cursor:pointer}
+    .red{background:#e74c3c;color:#fff}.orange{background:#f39c12;color:#fff}
+    .info{font-size:11px;line-height:1.5}
+    .counts{display:flex;justify-content:space-around;text-align:center}
+    .num{font-size:20px;font-weight:700}
+    input[type=range]{width:100%}
+    .note{color:#69db7c;font-size:10px;margin-top:5px}
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="ui">
+  <h2>🌐 Toroidal Go</h2>
+  <div class="box">
+    <div class="row">Next: <div class="dot black" id="turn"></div><span id="turnTxt">Black</span></div>
+  </div>
+
+  <div class="box counts">
+    <div><div class="num" id="bc">0</div>Black</div>
+    <div><div class="num" id="wc">0</div>White</div>
+  </div>
+
+  <div class="box counts" style="font-size:11px">
+    <div>⬤ captured: <span id="capB">0</span></div>
+    <div>○ captured: <span id="capW">0</span></div>
+  </div>
+
+  <button class="orange" onclick="G.undo()">↩ Undo</button>
+  <button class="red" onclick="G.clear()">🗑 Clear</button>
+
+  <div class="box">
+    <div style="margin-bottom:5px">Grid: <span id="gv">19</span>×<span id="gv2">19</span></div>
+    <input type="range" min="3" max="20" value="19" step="1"
+      oninput="document.getElementById('gv').textContent=document.getElementById('gv2').textContent=this.value"
+      onchange="G.setGrid(+this.value)">
+  </div>
+
+  <div class="box info">
+    <b>Click</b> → place stone<br>
+    <b>Right-click</b> → remove<br>
+    <b>Drag</b> → pan view<br>
+    <b>Scroll</b> → zoom<br>
+    <div class="note">✓ Torus topology (4 neighbors with wrap).<br>
+    Endless feel: view wraps + tiled rendering.<br>
+    Stones shrink near borders; fade only at rim.</div>
+  </div>
+</div>
+
+<script>
+const G = {
+  grid: 19,
+  turn: 'black',
+  stones: {},
+  captured: {black: 0, white: 0},
+  history: [],
+
+  canvas: null,
+  ctx: null,
+
+  viewX: 0,
+  viewY: 0,
+  zoom: 0.85,
+  baseRadius: 0,
+  radius: 0,
+
+  isDragging: false,
+  dragMoved: false,
+  lastMouse: {x:0,y:0},
+
+  init() {
+    this.canvas = document.getElementById('c');
+    this.ctx = this.canvas.getContext('2d');
+    this.resize();
+    this.bindEvents();
+    this.viewX = this.grid / 2;
+    this.viewY = this.grid / 2;
+    this.zoom = 0.85;
+    this.updateUI();
+    this.render();
+  },
+
+  resize() {
+    this.canvas.width = window.innerWidth - 200;
+    this.canvas.height = window.innerHeight;
+    this.cx = this.canvas.width / 2;
+    this.cy = this.canvas.height / 2;
+    this.baseRadius = Math.min(this.cx, this.cy) * 0.9;
+    this.updateRadius();
+    this.render();
+  },
+
+  updateRadius() {
+    this.radius = this.baseRadius * (this.grid / 19);
+    this.radius = Math.max(this.radius, 60);
+  },
+
+  wrap(v) {
+    return ((v % this.grid) + this.grid) % this.grid;
+  },
+
+  key(x, y) {
+    return `${this.wrap(x)},${this.wrap(y)}`;
+  },
+
+  neighbors(x, y) {
+    return [
+      [this.wrap(x-1), y],
+      [this.wrap(x+1), y],
+      [x, this.wrap(y-1)],
+      [x, this.wrap(y+1)]
+    ];
+  },
+
+  projectFromDelta(dx, dy) {
+    const scale = this.radius * this.zoom * 2 / this.grid;
+    const sx = dx * scale;
+    const sy = dy * scale;
+
+    const dist = Math.sqrt(sx*sx + sy*sy);
+    const maxDist = this.radius * 0.95;
+    if (dist > maxDist) return null;
+
+    const normDist = dist / maxDist;
+
+    // fisheye distortion
+    const fishEye = Math.sin(normDist * Math.PI / 2);
+    const distortion = normDist > 0.001 ? fishEye / normDist : 1;
+
+    // curvature size scaling (center ~1, edge smaller)
+    const curvScale = Math.max(0.35, 1 - normDist * 0.65);
+
+    // ✅ edge-only fade: stays ~1 until rimStart, then fades quickly
+    const rimStart = 0.88;
+    const t = Math.max(0, (normDist - rimStart) / (1 - rimStart)); // 0..1
+    const edgeFade = 1 - t*t*t; // cubic falloff
+    const alpha = Math.max(0.15, edgeFade);
+
+    return {
+      x: this.cx + sx * distortion,
+      y: this.cy + sy * distortion,
+      scale: curvScale,
+      alpha
+    };
+  },
+
+  project(gx, gy) {
+    let dx = gx - this.viewX;
+    let dy = gy - this.viewY;
+    dx = dx - Math.round(dx / this.grid) * this.grid;
+    dy = dy - Math.round(dy / this.grid) * this.grid;
+    return this.projectFromDelta(dx, dy);
+  },
+
+  projectTiled(gx, gy, ox, oy) {
+    const dx = (gx + ox) - this.viewX;
+    const dy = (gy + oy) - this.viewY;
+    return this.projectFromDelta(dx, dy);
+  },
+
+  tileOffsets() {
+    const visibleHalf = (this.grid / 2) / this.zoom;
+    const k = Math.max(1, Math.ceil(visibleHalf / this.grid) + 1);
+    const arr = [];
+    for (let i = -k; i <= k; i++) arr.push(i * this.grid);
+    return arr;
+  },
+
+  unproject(screenX, screenY) {
+    const sx = screenX - this.cx;
+    const sy = screenY - this.cy;
+    const screenDist = Math.sqrt(sx*sx + sy*sy);
+    const maxDist = this.radius * 0.95;
+    if (screenDist > maxDist || screenDist < 0.001) return null;
+
+    const normDist = screenDist / maxDist;
+    const angle = Math.asin(Math.min(1, normDist)) / (Math.PI / 2);
+    const invDistortion = normDist > 0.001 ? angle / normDist : 1;
+
+    const scale = this.radius * this.zoom * 2 / this.grid;
+    const gx = this.viewX + (sx * invDistortion) / scale;
+    const gy = this.viewY + (sy * invDistortion) / scale;
+
+    return { x: this.wrap(Math.round(gx)), y: this.wrap(Math.round(gy)) };
+  },
+
+  render() {
+    const ctx = this.ctx;
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+
+    ctx.fillStyle = '#1a1a2e';
+    ctx.fillRect(0, 0, w, h);
+
+    const gradient = ctx.createRadialGradient(this.cx, this.cy, 0, this.cx, this.cy, this.radius);
+    gradient.addColorStop(0, '#dcb35c');
+    gradient.addColorStop(0.85, '#c9a84c');
+    gradient.addColorStop(1, '#1a1a2e');
+    ctx.fillStyle = gradient;
+    ctx.beginPath();
+    ctx.arc(this.cx, this.cy, this.radius, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+    ctx.lineWidth = this.grid < 10 ? 2 : 1.5;
+
+    const gridSpacing = this.radius * this.zoom * 2 / this.grid;
+    const maxLineDistSq = gridSpacing * gridSpacing * 200;
+
+    const offs = this.tileOffsets();
+
+    // grid lines (tiled, including boundaries)
+    for (const oy of offs) for (const ox of offs) {
+      // horizontals
+      for (let y = 0; y <= this.grid; y++) {
+        ctx.beginPath();
+        let lastP = null;
+        for (let x = 0; x <= this.grid; x++) {
+          const p = this.projectTiled(x, y, ox, oy);
+          if (!p) { lastP = null; continue; }
+          if (!lastP) ctx.moveTo(p.x, p.y);
+          else {
+            const dx = p.x - lastP.x, dy = p.y - lastP.y;
+            if (dx*dx + dy*dy < maxLineDistSq) ctx.lineTo(p.x, p.y);
+            else ctx.moveTo(p.x, p.y);
+          }
+          lastP = p;
+        }
+        ctx.stroke();
+      }
+
+      // verticals
+      for (let x = 0; x <= this.grid; x++) {
+        ctx.beginPath();
+        let lastP = null;
+        for (let y = 0; y <= this.grid; y++) {
+          const p = this.projectTiled(x, y, ox, oy);
+          if (!p) { lastP = null; continue; }
+          if (!lastP) ctx.moveTo(p.x, p.y);
+          else {
+            const dx = p.x - lastP.x, dy = p.y - lastP.y;
+            if (dx*dx + dy*dy < maxLineDistSq) ctx.lineTo(p.x, p.y);
+            else ctx.moveTo(p.x, p.y);
+          }
+          lastP = p;
+        }
+        ctx.stroke();
+      }
+    }
+
+    // intersection dots (no alpha fade needed)
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    for (const oy of offs) for (const ox of offs) {
+      for (let x = 0; x <= this.grid; x++) for (let y = 0; y <= this.grid; y++) {
+        const p = this.projectTiled(x, y, ox, oy);
+        if (p) {
+          const dotSize = Math.max(1.8, 4 * p.scale);
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, dotSize, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    // stones (tiled) — shrink near borders, fade only at rim
+    const baseStoneRadius = this.radius * this.zoom * 0.8 / this.grid;
+
+    for (const key in this.stones) {
+      const [x, y] = key.split(',').map(Number);
+      const color = this.stones[key];
+
+      for (const oy of offs) for (const ox of offs) {
+        const p = this.projectTiled(x, y, ox, oy);
+        if (!p) continue;
+
+const centerBoost = 1 + 0.35 * Math.min(1, (p.alpha - 0.15) / (1 - 0.15));
+const r = baseStoneRadius * p.scale * centerBoost;
+
+
+
+        ctx.globalAlpha = p.alpha;
+
+        ctx.fillStyle = 'rgba(0,0,0,0.3)';
+        ctx.beginPath();
+        ctx.arc(p.x + 2, p.y + 2, r, 0, Math.PI * 2);
+        ctx.fill();
+
+        const stoneGrad = ctx.createRadialGradient(p.x - r*0.3, p.y - r*0.3, 0, p.x, p.y, r);
+        if (color === 'black') { stoneGrad.addColorStop(0, '#4a4a4a'); stoneGrad.addColorStop(1, '#1a1a1a'); }
+        else { stoneGrad.addColorStop(0, '#ffffff'); stoneGrad.addColorStop(1, '#d0d0d0'); }
+
+        ctx.fillStyle = stoneGrad;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.15)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(this.cx, this.cy, this.radius, 0, Math.PI * 2);
+    ctx.stroke();
+  },
+
+  bindEvents() {
+    const c = this.canvas;
+
+    c.addEventListener('mousedown', e => {
+      if (e.button === 0) {
+        this.isDragging = true;
+        this.dragMoved = false;
+        this.lastMouse = {x: e.clientX, y: e.clientY};
+      }
+    });
+
+    c.addEventListener('mousemove', e => {
+      if (!this.isDragging) return;
+
+      const dx = e.clientX - this.lastMouse.x;
+      const dy = e.clientY - this.lastMouse.y;
+
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) this.dragMoved = true;
+
+      const panScale = this.grid / (this.radius * this.zoom * 2);
+      this.viewX -= dx * panScale;
+      this.viewY -= dy * panScale;
+
+      this.viewX = this.wrap(this.viewX);
+      this.viewY = this.wrap(this.viewY);
+
+      this.lastMouse = {x: e.clientX, y: e.clientY};
+      this.render();
+    });
+
+    c.addEventListener('mouseup', e => {
+      if (e.button === 0) {
+        if (!this.dragMoved) this.handleClick(e);
+        this.isDragging = false;
+      }
+    });
+
+    c.addEventListener('mouseleave', () => { this.isDragging = false; });
+
+    c.addEventListener('contextmenu', e => {
+      e.preventDefault();
+      const rect = c.getBoundingClientRect();
+      const pos = this.unproject(e.clientX - rect.left, e.clientY - rect.top);
+      if (pos) {
+        const k = this.key(pos.x, pos.y);
+        if (k in this.stones) {
+          delete this.stones[k];
+          this.updateUI();
+          this.render();
+        }
+      }
+    });
+
+    c.addEventListener('wheel', e => {
+      e.preventDefault();
+      const zoomFactor = e.deltaY > 0 ? 0.9 : 1.1;
+      this.zoom = Math.max(0.2, Math.min(2, this.zoom * zoomFactor));
+      this.render();
+    });
+
+    window.addEventListener('resize', () => this.resize());
+  },
+
+  handleClick(e) {
+    const rect = this.canvas.getBoundingClientRect();
+    const pos = this.unproject(e.clientX - rect.left, e.clientY - rect.top);
+    if (!pos) return;
+
+    const k = this.key(pos.x, pos.y);
+    if (k in this.stones) return;
+
+    this.placeStone(pos.x, pos.y);
+  },
+
+  getGroup(startX, startY) {
+    const color = this.stones[this.key(startX, startY)];
+    if (!color) return [];
+
+    const group = [];
+    const visited = new Set();
+    const queue = [[startX, startY]];
+
+    while (queue.length) {
+      const [x, y] = queue.shift();
+      const k = this.key(x, y);
+      if (visited.has(k)) continue;
+      if (this.stones[k] !== color) continue;
+
+      visited.add(k);
+      group.push(k);
+
+      for (const [nx, ny] of this.neighbors(x, y)) queue.push([nx, ny]);
+    }
+    return group;
+  },
+
+  countLiberties(group) {
+    const liberties = new Set();
+    for (const k of group) {
+      const [x, y] = k.split(',').map(Number);
+      for (const [nx, ny] of this.neighbors(x, y)) {
+        const nk = this.key(nx, ny);
+        if (!(nk in this.stones)) liberties.add(nk);
+      }
+    }
+    return liberties.size;
+  },
+
+  placeStone(x, y) {
+    const k = this.key(x, y);
+    if (k in this.stones) return false;
+
+    const color = this.turn;
+    const opponent = color === 'black' ? 'white' : 'black';
+
+    this.stones[k] = color;
+
+    let captured = 0;
+    for (const [nx, ny] of this.neighbors(x, y)) {
+      const nk = this.key(nx, ny);
+      if (this.stones[nk] === opponent) {
+        const group = this.getGroup(nx, ny);
+        if (this.countLiberties(group) === 0) {
+          captured += group.length;
+          for (const gk of group) delete this.stones[gk];
+        }
+      }
+    }
+    if (captured > 0) this.captured[color] += captured;
+
+    const ownGroup = this.getGroup(x, y);
+    if (this.countLiberties(ownGroup) === 0 && captured === 0) {
+      delete this.stones[k];
+      return false;
+    }
+
+    this.history.push({key: k, color, captured});
+    this.turn = opponent;
+    this.updateUI();
+    this.render();
+    return true;
+  },
+
+  undo() {
+    if (!this.history.length) return;
+    const last = this.history.pop();
+    delete this.stones[last.key];
+    this.turn = last.color;
+    this.updateUI();
+    this.render();
+  },
+
+  clear() {
+    this.stones = {};
+    this.captured = {black: 0, white: 0};
+    this.history = [];
+    this.turn = 'black';
+    this.updateUI();
+    this.render();
+  },
+
+  setGrid(n) {
+    this.grid = n;
+    this.updateRadius();
+    this.clear();
+    this.viewX = n / 2;
+    this.viewY = n / 2;
+    this.zoom = 0.85;
+    this.render();
+  },
+
+  updateUI() {
+    document.getElementById('turn').className = 'dot ' + this.turn;
+    document.getElementById('turnTxt').textContent = this.turn === 'black' ? 'Black' : 'White';
+
+    let b = 0, w = 0;
+    for (const k in this.stones) (this.stones[k] === 'black') ? b++ : w++;
+
+    document.getElementById('bc').textContent = b;
+    document.getElementById('wc').textContent = w;
+    document.getElementById('capB').textContent = this.captured.black;
+    document.getElementById('capW').textContent = this.captured.white;
+  }
+};
+
+G.init();
+</script>
+</body>
+</html>
